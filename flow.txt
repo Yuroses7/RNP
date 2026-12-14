@@ -538,3 +538,5 @@ This repository currently contains a PostgreSQL-based prototype and mock end-to-
 The successful demo does not represent production deployment or validation against real cardholder data.
 
 Production usage requires additional security reviews, permission verification, failure recovery testing, source integration, and UAT approval.
+
+https://app.notion.com/p/RNP_KTC-4367e9e819468042a967c558ac893ad2?source=copy_link
