@@ -1,0 +1,180 @@
+-- =====================================================================
+-- Patch EXP Date : Huawei Cloud (RNP Domain) schema
+-- Dialect: PostgreSQL-compatible (GaussDB / PostgreSQL). ปรับ type ถ้า DB จริงเป็นอย่างอื่น
+-- Flow: STG(encrypted) -> sp_patch_exp_date -> DEC(decrypted) -> vcactx -> LOG
+-- =====================================================================
+
+CREATE SCHEMA IF NOT EXISTS patch_exp;
+SET search_path = patch_exp;
+
+-- ---------------------------------------------------------------------
+-- 1) BATCH HEADER : สถานะภาพรวมของแต่ละ batch (กันรันซ้ำ + resume)
+-- ---------------------------------------------------------------------
+CREATE TABLE patch_batch (
+    batch_id          VARCHAR(40)  PRIMARY KEY,          -- แปะมาจากต้นทาง เช่น patch_exp_20261214_1300
+    source_run_date   DATE         NOT NULL,
+    status            VARCHAR(20)  NOT NULL DEFAULT 'RECEIVING',
+        -- RECEIVING -> RECEIVED -> DECRYPTING -> DECRYPTED -> PATCHING -> COMPLETED
+        -- FAILED / PARTIAL / CANCELLED
+    total_rows_expected  INT,                            -- ต้นทางส่งมาบอก ใช้ reconcile
+    total_chunks_expected INT,
+    rows_received     INT          NOT NULL DEFAULT 0,
+    rows_valid        INT          NOT NULL DEFAULT 0,
+    rows_rejected     INT          NOT NULL DEFAULT 0,
+    rows_patched      INT          NOT NULL DEFAULT 0,
+    rows_skipped      INT          NOT NULL DEFAULT 0,   -- เช่น exp ไม่เปลี่ยน
+    rows_failed       INT          NOT NULL DEFAULT 0,
+    retry_count       INT          NOT NULL DEFAULT 0,
+    key_version       VARCHAR(20),                       -- เวอร์ชัน key AES ที่ใช้เข้ารหัส
+    source_checksum   VARCHAR(64),                       -- checksum รวมทั้ง batch จากต้นทาง
+    error_message     VARCHAR(2000),
+    started_at        TIMESTAMP    NOT NULL DEFAULT now(),
+    finished_at       TIMESTAMP,
+    updated_at        TIMESTAMP    NOT NULL DEFAULT now(),
+    CONSTRAINT ck_batch_status CHECK (status IN
+      ('RECEIVING','RECEIVED','DECRYPTING','DECRYPTED','PATCHING',
+       'COMPLETED','PARTIAL','FAILED','CANCELLED'))
+);
+
+-- ---------------------------------------------------------------------
+-- 2) CHUNK CONTROL : คุมสถานะทีละ chunk (2,000 rows) เพื่อ resume เฉพาะที่พลาด
+-- ---------------------------------------------------------------------
+CREATE TABLE patch_chunk (
+    batch_id        VARCHAR(40)  NOT NULL REFERENCES patch_batch(batch_id),
+    chunk_no        INT          NOT NULL,
+    row_count       INT          NOT NULL,
+    chunk_checksum  VARCHAR(64),
+    status          VARCHAR(20)  NOT NULL DEFAULT 'LOADED',
+        -- LOADED -> DECRYPTED -> PATCHED / FAILED
+    attempt         INT          NOT NULL DEFAULT 1,
+    error_message   VARCHAR(2000),
+    created_at      TIMESTAMP    NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMP    NOT NULL DEFAULT now(),
+    PRIMARY KEY (batch_id, chunk_no),
+    CONSTRAINT ck_chunk_status CHECK (status IN ('LOADED','DECRYPTED','PATCHED','FAILED'))
+);
+
+-- ---------------------------------------------------------------------
+-- 3) STG (ENCRYPTED) : รับข้อมูลที่เข้ารหัสจาก Cloud Run Job
+--    คอลัมน์ธุรกิจ (card key, exp) ปรับให้ตรงกับ dataview จริง
+-- ---------------------------------------------------------------------
+CREATE TABLE stg_patch_exp (
+    batch_id        VARCHAR(40)  NOT NULL,
+    chunk_no        INT          NOT NULL,
+    row_no          INT          NOT NULL,               -- ลำดับแถวใน batch
+    pan_enc         BYTEA        NOT NULL,               -- PAN เข้ารหัส AES-256
+    pan_hash        VARCHAR(64)  NOT NULL,               -- hash (HMAC) ไว้ match โดยไม่ต้อง decrypt
+    iv              BYTEA,                               -- IV ของ AES-CBC (ถ้าไม่ได้ฝังใน pan_enc)
+    old_exp_date    VARCHAR(4),                          -- MMYY หรือ format ตามระบบ (เข้ารหัสได้ถ้าต้องการ)
+    new_exp_date    VARCHAR(4)   NOT NULL,
+    row_status      VARCHAR(12)  NOT NULL DEFAULT 'NEW', -- NEW / VALID / REJECTED / DONE / FAILED
+    error_code      VARCHAR(30),
+    created_at      TIMESTAMP    NOT NULL DEFAULT now(),
+    PRIMARY KEY (batch_id, row_no),
+    FOREIGN KEY (batch_id, chunk_no) REFERENCES patch_chunk(batch_id, chunk_no)
+);
+CREATE INDEX ix_stg_chunk  ON stg_patch_exp (batch_id, chunk_no, row_status);
+CREATE INDEX ix_stg_hash   ON stg_patch_exp (pan_hash);
+CREATE INDEX ix_stg_create ON stg_patch_exp (created_at);        -- ใช้ purge
+
+-- ---------------------------------------------------------------------
+-- 4) REJECT (dead-letter) : แถวที่ validate ไม่ผ่าน เก็บไว้ตรวจสอบ
+-- ---------------------------------------------------------------------
+CREATE TABLE stg_patch_exp_reject (
+    reject_id    BIGSERIAL    PRIMARY KEY,
+    batch_id     VARCHAR(40)  NOT NULL,
+    row_no       INT,
+    pan_hash     VARCHAR(64),
+    pan_masked   VARCHAR(19),                            -- 123456******7890
+    reason_code  VARCHAR(30)  NOT NULL,
+    reason_text  VARCHAR(500),
+    created_at   TIMESTAMP    NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_reject_batch ON stg_patch_exp_reject (batch_id);
+
+-- ---------------------------------------------------------------------
+-- 5) DEC (DECRYPTED WORKING) : ผลหลัง decrypt ก่อน patch
+--    PCI: ควรลบทันทีหลัง patch สำเร็จ (ไม่รอ 7 วัน) และจำกัดสิทธิ์ให้ proc owner เท่านั้น
+-- ---------------------------------------------------------------------
+CREATE TABLE dec_patch_exp (
+    batch_id        VARCHAR(40)  NOT NULL,
+    row_no          INT          NOT NULL,
+    chunk_no        INT          NOT NULL,
+    pan             VARCHAR(19)  NOT NULL,
+    pan_hash        VARCHAR(64)  NOT NULL,
+    new_exp_date    VARCHAR(4)   NOT NULL,
+    status          VARCHAR(12)  NOT NULL DEFAULT 'READY',  -- READY / PATCHED / SKIPPED / FAILED
+    error_code      VARCHAR(30),
+    updated_at      TIMESTAMP    NOT NULL DEFAULT now(),
+    PRIMARY KEY (batch_id, row_no)
+);
+CREATE INDEX ix_dec_chunk ON dec_patch_exp (batch_id, chunk_no, status);
+
+-- ---------------------------------------------------------------------
+-- 6) LOG : เก็บ Before/After ใน transaction เดียวกับการ update
+-- ---------------------------------------------------------------------
+CREATE TABLE log_patch_exp (
+    log_id          BIGSERIAL    PRIMARY KEY,
+    batch_id        VARCHAR(40)  NOT NULL,
+    row_no          INT          NOT NULL,
+    pan_hash        VARCHAR(64)  NOT NULL,
+    pan_masked      VARCHAR(19),
+    exp_date_before VARCHAR(4),
+    exp_date_after  VARCHAR(4),
+    result          VARCHAR(12)  NOT NULL,               -- PATCHED / SKIPPED / FAILED
+    reason          VARCHAR(200),
+    patched_by      VARCHAR(60)  NOT NULL DEFAULT current_user,
+    patched_at      TIMESTAMP    NOT NULL DEFAULT now(),
+    UNIQUE (batch_id, row_no)                            -- กัน log ซ้ำ = ช่วย idempotent
+);
+CREATE INDEX ix_log_batch ON log_patch_exp (batch_id);
+CREATE INDEX ix_log_time  ON log_patch_exp (patched_at);  -- ใช้ purge
+
+-- ---------------------------------------------------------------------
+-- 7) SUMMARY VIEW : ให้ Cloud Run Job อ่านไปส่ง e-mail (step 6.3)
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_patch_batch_summary AS
+SELECT b.batch_id,
+       b.source_run_date,
+       b.status,
+       b.total_rows_expected,
+       b.rows_received,
+       b.rows_valid,
+       b.rows_rejected,
+       b.rows_patched,
+       b.rows_skipped,
+       b.rows_failed,
+       b.retry_count,
+       (SELECT count(*) FROM patch_chunk c WHERE c.batch_id = b.batch_id)                      AS chunks_total,
+       (SELECT count(*) FROM patch_chunk c WHERE c.batch_id = b.batch_id AND c.status='FAILED') AS chunks_failed,
+       (b.total_rows_expected = b.rows_received)                                                AS reconcile_ok,
+       b.started_at,
+       b.finished_at,
+       b.error_message
+FROM patch_batch b;
+
+-- ---------------------------------------------------------------------
+-- 8) PURGE : ลบ STG / LOG / REJECT / batch เก่าเกิน 7 วัน (เรียกท้าย proc)
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE PROCEDURE sp_purge_patch_exp(p_days INT DEFAULT 7)
+LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM stg_patch_exp        WHERE created_at < now() - make_interval(days => p_days);
+    DELETE FROM stg_patch_exp_reject WHERE created_at < now() - make_interval(days => p_days);
+    DELETE FROM dec_patch_exp        WHERE updated_at < now() - make_interval(days => 1);  -- มี PAN: เก็บสั้นที่สุด
+    DELETE FROM log_patch_exp        WHERE patched_at < now() - make_interval(days => p_days);
+    DELETE FROM patch_chunk          WHERE created_at < now() - make_interval(days => p_days);
+    DELETE FROM patch_batch          WHERE started_at < now() - make_interval(days => p_days)
+                                       AND status IN ('COMPLETED','CANCELLED');
+END $$;
+
+-- ---------------------------------------------------------------------
+-- 9) สิทธิ์ (Least privilege) ตัวอย่าง
+-- ---------------------------------------------------------------------
+-- CREATE ROLE svc_patch_loader LOGIN;   -- ใช้โดย Cloud Run Job
+-- GRANT USAGE ON SCHEMA patch_exp TO svc_patch_loader;
+-- GRANT INSERT, SELECT ON stg_patch_exp, stg_patch_exp_reject, patch_chunk TO svc_patch_loader;
+-- GRANT INSERT, SELECT, UPDATE ON patch_batch TO svc_patch_loader;
+-- GRANT SELECT ON v_patch_batch_summary TO svc_patch_loader;
+-- GRANT EXECUTE ON PROCEDURE sp_patch_exp_date TO svc_patch_loader;   -- (proc ยังไม่ได้เขียน)
+-- REVOKE ALL ON dec_patch_exp FROM svc_patch_loader;                  -- loader ห้ามเห็น PAN ที่ decrypt แล้ว

@@ -1,0 +1,540 @@
+# RNP – Patch EXP Date
+
+ระบบสำหรับจัดการกระบวนการ Patch Expiration Date ของบัตร โดยใช้ข้อมูลจาก Source System ผ่านกระบวนการ Validate, Load, Decrypt และ Update ข้อมูลใน VCACTX พร้อมบันทึกผลการทำงานและตรวจสอบความถูกต้องของ Batch
+
+> **Project Status:** Database Prototype / End-to-End Demo Completed  
+> **Database:** PostgreSQL 18.3  
+> **Environment:** Windows 11 / CMD  
+> **Language:** Python / SQL
+
+---
+
+## 1. Project Overview
+
+### Objective
+
+ระบบมีวัตถุประสงค์เพื่อแก้ไขปัญหาการเลือกบัตรของลูกค้า (Card Pointer) ที่อาจชี้ไปยังบัตร INACTIVE เนื่องจาก Expiration Date ของบัตร INACTIVE ใหม่กว่าบัตร ACTIVE
+
+แนวทางการแก้ไขคือปรับลด Expiration Date ของบัตร INACTIVE ให้มีค่าน้อยกว่าบัตร ACTIVE เพื่อให้ระบบสามารถเลือกบัตร ACTIVE ได้ตาม Business Logic ที่กำหนด
+
+**Business Rules**
+
+1. ประมวลผลเฉพาะบัตร INACTIVE
+2. ไม่แก้ไข Expiration Date ของบัตร ACTIVE
+3. New Expiration Date ต้องน้อยกว่า Old Expiration Date
+4. ตรวจสอบความถูกต้องของ PAN และ Expiration Date ก่อน Patch
+5. บันทึกผลการ Patch ลง Log
+6. Scrub PAN ในตาราง Decrypted Data หลังประมวลผล
+7. รองรับการประมวลผลแบบ Batch และ Chunk
+8. ป้องกันการประมวลผล Batch ที่เสร็จสมบูรณ์ซ้ำ
+
+### Processing Flow
+
+Source Data → Validation → STG → Decryption → DEC → VCACTX Update → LOG → Summary
+
+---
+
+## 2. Project Structure
+
+```text
+patch_exp_job/
+│
+├── .env.example
+├── Dockerfile
+├── README.md
+├── requirements.txt
+│
+├── patch_job/
+│   ├── __init__.py
+│   ├── config.py
+│   ├── db.py
+│   ├── loader.py
+│   ├── logging_setup.py
+│   ├── main.py
+│   ├── notifier.py
+│   ├── source.py
+│   └── validator.py
+│
+├── sql/
+│   ├── 000_mock_env.sql
+│   ├── 001_schema.sql
+│   ├── 002_mock_dataview.sql
+│   ├── 003_mock_seed_vcactx.sql
+│   ├── 004_sp_patch_exp_date.sql
+│   ├── 005_grants.sql
+│   └── 006_demo.sql
+│
+├── tests/
+│   ├── __init__.py
+│   └── test_validator.py
+│
+└── archive/
+    └── Legacy SQL files
+```
+
+### Directory Description
+
+| Directory / File | Description |
+|---|---|
+| `patch_job/` | Python application |
+| `sql/` | Database scripts |
+| `tests/` | Unit tests |
+| `archive/` | Previous SQL versions |
+| `main.py` | Application entry point |
+| `source.py` | Source data integration |
+| `validator.py` | Data validation |
+| `loader.py` | Batch and STG management |
+| `db.py` | Database connection |
+| `config.py` | Application configuration |
+| `notifier.py` | Notification |
+| `logging_setup.py` | Logging configuration |
+| `Dockerfile` | Container configuration |
+| `requirements.txt` | Python dependencies |
+
+---
+
+## 3. Requirements
+
+### Software
+
+- Windows 10 / Windows 11
+- PostgreSQL 18.x
+- pgAdmin 4
+- Python 3.x
+- Git
+- Docker (for containerization)
+
+### PostgreSQL
+
+ตรวจสอบ PostgreSQL Version:
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" --version
+```
+
+Expected:
+
+```text
+psql (PostgreSQL) 18.3
+```
+
+---
+
+## 4. Database Setup
+
+### Step 1: Create Database
+
+สามารถสร้าง Database ผ่าน pgAdmin 4 หรือใช้ SQL:
+
+```sql
+CREATE DATABASE patch_demo;
+```
+
+### Step 2: Connect to Database
+
+เปิด Windows CMD:
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -d patch_demo
+```
+
+หรือเปิด Query Tool ใน pgAdmin โดยเลือก Database `patch_demo`
+
+### Step 3: Execute SQL Scripts
+
+**สำคัญ:** สำหรับการติดตั้งใหม่ ให้ใช้ SQL ตามลำดับต่อไปนี้
+
+#### 000_mock_env.sql
+
+สร้าง Mock Environment สำหรับ Demo
+
+- Create demo roles
+- Create `public.vcactx`
+- Prepare database environment
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -d patch_demo -f "sql\000_mock_env.sql"
+```
+
+#### 001_schema.sql
+
+สร้าง Database Schema สำหรับระบบ Patch
+
+ประกอบด้วย:
+
+- `patch_exp.patch_batch`
+- `patch_exp.patch_chunk`
+- `patch_exp.stg_patch_exp`
+- `patch_exp.stg_patch_exp_reject`
+- `patch_exp.dec_patch_exp`
+- `patch_exp.log_patch_exp`
+- `patch_exp.v_patch_batch_summary`
+- `patch_exp.sp_purge_patch_exp`
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -d patch_demo -f "sql\001_schema.sql"
+```
+
+#### 002_mock_dataview.sql
+
+สร้าง Mock Source Data จำนวน 10,000 บัตร
+
+ข้อมูลประกอบด้วย:
+
+- 2,500 Customers
+- 2,500 ACTIVE Cards
+- 7,500 INACTIVE Cards
+
+กำหนดให้ EXP Date ของ INACTIVE มากกว่า ACTIVE เพื่อจำลองสถานการณ์ที่ต้อง Patch
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -d patch_demo -f "sql\002_mock_dataview.sql"
+```
+
+#### 003_mock_seed_vcactx.sql
+
+นำข้อมูล Mock จาก Source เข้าสู่ `public.vcactx`
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -d patch_demo -f "sql\003_mock_seed_vcactx.sql"
+```
+
+#### 004_sp_patch_exp_date.sql
+
+สร้าง Stored Procedure สำหรับประมวลผล Patch
+
+หน้าที่หลัก:
+
+1. ตรวจสอบ Batch
+2. Decrypt PAN
+3. Validate ข้อมูล
+4. Insert ข้อมูลลง DEC
+5. Update Expiration Date เฉพาะบัตร INACTIVE
+6. Insert Processing Log
+7. Scrub PAN หลังประมวลผล
+8. Update Batch Status และ Summary
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -d patch_demo -f "sql\004_sp_patch_exp_date.sql"
+```
+
+#### 005_grants.sql
+
+กำหนด Permissions ให้กับ Service Roles
+
+- `svc_patch_loader`
+- `svc_patch_runner`
+
+แยกสิทธิ์ระหว่างการโหลดข้อมูลและการประมวลผล Patch
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -d patch_demo -f "sql\005_grants.sql"
+```
+
+#### 006_demo.sql
+
+เรียกใช้งาน End-to-End Demo
+
+กระบวนการประกอบด้วย:
+
+1. Reset Mock VCACTX
+2. Generate Patch Data
+3. Create Batch
+4. Create Chunks
+5. Encrypt PAN
+6. Load STG
+7. Execute Stored Procedure
+8. Verify Patch Results
+9. Verify PAN Scrubbing
+10. Verify Batch Summary
+11. Test Idempotency
+
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -d patch_demo -f "sql\006_demo.sql"
+```
+
+> **WARNING:** `006_demo.sql` มีคำสั่ง DELETE และ Seed ข้อมูลใหม่ใน `public.vcactx` ใช้เฉพาะ Database สำหรับ DEMO เท่านั้น ห้ามใช้กับ Production Database
+
+---
+
+## 5. Database Verification
+
+หลังจากรัน Demo สำเร็จ สามารถตรวจสอบข้อมูลผ่าน pgAdmin 4 Query Tool ได้
+
+### 5.1 Check Database Connection
+
+```sql
+SELECT
+    current_database(),
+    current_user,
+    current_schema();
+```
+
+ควรเชื่อมต่อ Database:
+
+```text
+patch_demo
+```
+
+### 5.2 Check VCACTX Data
+
+```sql
+SELECT *
+FROM public.vcactx
+LIMIT 100;
+```
+
+### 5.3 Count Cards by Status
+
+```sql
+SELECT
+    card_status,
+    COUNT(*) AS total_cards
+FROM public.vcactx
+GROUP BY card_status
+ORDER BY card_status;
+```
+
+Expected:
+
+| Card Status | Total |
+|---|---:|
+| ACTIVE | 2,500 |
+| INACTIVE | 7,500 |
+
+### 5.4 Check Patch Logs
+
+```sql
+SELECT
+    result,
+    reason,
+    COUNT(*) AS total
+FROM patch_exp.log_patch_exp
+WHERE batch_id = 'demo_20261215_0001'
+GROUP BY result, reason;
+```
+
+### 5.5 Compare EXP Date Before and After
+
+```sql
+SELECT
+    row_no,
+    pan_masked,
+    exp_date_before,
+    exp_date_after,
+    result,
+    reason,
+    patched_at
+FROM patch_exp.log_patch_exp
+WHERE batch_id = 'demo_20261215_0001'
+ORDER BY row_no
+LIMIT 100;
+```
+
+### 5.6 Check Batch Summary
+
+```sql
+SELECT *
+FROM patch_exp.v_patch_batch_summary
+WHERE batch_id = 'demo_20261215_0001';
+```
+
+### 5.7 Check PAN Scrubbing
+
+```sql
+SELECT
+    COUNT(*) AS total_rows,
+    COUNT(pan) AS pan_remaining
+FROM patch_exp.dec_patch_exp
+WHERE batch_id = 'demo_20261215_0001';
+```
+
+Expected:
+
+```text
+total_rows    = 7500
+pan_remaining = 0
+```
+
+---
+
+## 6. Demo Results
+
+ผลการทดสอบ PostgreSQL End-to-End Demo เมื่อวันที่ 15 December 2026
+
+| Metric | Result |
+|---|---:|
+| Total Mock Cards | 10,000 |
+| Customers | 2,500 |
+| ACTIVE Cards | 2,500 |
+| INACTIVE Cards | 7,500 |
+| Patched Rows | 7,500 |
+| Skipped Rows | 0 |
+| Failed Rows | 0 |
+| Total Chunks | 4 |
+| PAN Scrubbed | 7,500 |
+| Idempotency Test | Passed |
+
+### Pointer Verification
+
+ก่อน Patch:
+
+```text
+Pointer INACTIVE = 2,500
+```
+
+หลัง Patch:
+
+```text
+Pointer ACTIVE = 2,500
+```
+
+### Batch Status
+
+```text
+COMPLETED
+```
+
+### Reconciliation
+
+```text
+total_rows_expected = 7500
+rows_received       = 7500
+rows_valid          = 7500
+rows_rejected       = 0
+rows_patched        = 7500
+rows_skipped        = 0
+rows_failed         = 0
+chunks_total        = 4
+chunks_failed       = 0
+reconcile_ok        = true
+```
+
+ผลดังกล่าวยืนยันว่า Database Prototype สามารถประมวลผล Mock Data ได้ตาม Business Logic ที่กำหนด
+
+---
+
+## 7. Python Application
+
+Python Application เป็นส่วนสำหรับเชื่อมต่อ Source System และจัดการ Batch Processing
+
+### Main Application Flow
+
+`patch_job/main.py`
+
+หน้าที่หลัก:
+
+1. Load Configuration
+2. Connect Database
+3. Acquire Batch Lock
+4. Read Source Data
+5. Validate Data
+6. Load STG by Chunk
+7. Finish Receiving
+8. Call Stored Procedure
+9. Generate Summary
+10. Send Notification
+
+### Python Modules
+
+| Module | Responsibility |
+|---|---|
+| `main.py` | Application entry point |
+| `config.py` | Environment configuration and secret retrieval |
+| `db.py` | Database connection |
+| `source.py` | BigQuery source integration |
+| `validator.py` | Data validation |
+| `loader.py` | Batch and chunk loading |
+| `notifier.py` | Email notification |
+| `logging_setup.py` | Structured logging |
+
+> **Development Status:** Python modules have been created, but full integration with the tested PostgreSQL Demo, BigQuery, and Cloud environment must be verified separately before declaring the Application End-to-End complete.
+
+---
+
+## 8. Environment Configuration
+
+ใช้ `.env.example` เป็น Template สำหรับ Configuration
+
+```text
+BATCH_ID=
+RUN_DATE=
+CHUNK_SIZE=
+
+GCP_PROJECT=
+SOURCE_TABLE=
+
+DB_HOST=
+DB_PORT=
+DB_NAME=
+DB_USER=
+DB_PASSWORD=
+
+PROC_SECRET_KEY=
+KEY_VERSION=
+```
+
+หมายเหตุ: ชื่อ Environment Variables ข้างต้นเป็นรายการตัวอย่าง ต้องตรวจสอบชื่อจริงกับ `patch_job/config.py` ก่อนนำไปใช้งาน
+
+ห้าม Commit ไฟล์ `.env` ที่มี Password, API Key หรือ Secret จริงลง Git Repository
+
+---
+
+## 9. Security Considerations
+
+- ห้ามเก็บ PAN แบบ Plain Text ใน STG
+- ห้ามเก็บ Decrypted PAN หลังการประมวลผลเสร็จ
+- ใช้ Secret Management สำหรับ Encryption Key
+- จำกัด Database Permissions ตาม Service Role
+- แยก Loader และ Runner
+- หลีกเลี่ยงการ Log Sensitive Information
+- ใช้ Mock Data สำหรับ Development และ Demo
+- ห้ามใช้ Demo Reset Script กับ Production
+
+---
+
+## 10. Current Development Status
+
+| Component | Status |
+|---|---|
+| PostgreSQL Mock Environment | Completed |
+| Database Schema | Completed |
+| Mock Data Generation | Completed |
+| VCACTX Seeding | Completed |
+| Stored Procedure | Demo Tested |
+| Batch Processing | Demo Tested |
+| Logging | Demo Tested |
+| PAN Scrubbing | Demo Tested |
+| Idempotency | Demo Tested |
+| Permission Verification | Pending |
+| Python Application Integration | Pending Verification |
+| BigQuery Integration | Pending Verification |
+| Cloud Deployment | Pending |
+| UAT | Pending |
+| Production Readiness | Pending |
+
+---
+
+## 11. Future Improvements
+
+1. Improve Retry and Failure Handling
+2. Verify Database Service Roles
+3. Test Invalid Encryption Key
+4. Test Invalid PAN and EXP Date
+5. Test Failed Chunk Recovery
+6. Verify Reconciliation under Partial Failure
+7. Integrate Python Application with PostgreSQL
+8. Integrate BigQuery Source
+9. Configure Cloud Secret Management
+10. Deploy and Test Cloud Job
+11. Perform UAT with Approved Test Data
+
+---
+
+## 12. Disclaimer
+
+This repository currently contains a PostgreSQL-based prototype and mock end-to-end demonstration.
+
+The successful demo does not represent production deployment or validation against real cardholder data.
+
+Production usage requires additional security reviews, permission verification, failure recovery testing, source integration, and UAT approval.

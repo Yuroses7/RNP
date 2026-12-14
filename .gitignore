@@ -1,0 +1,15 @@
+(
+echo .env
+echo .env.*
+echo !.env.example
+echo __pycache__/
+echo *.py[cod]
+echo .pytest_cache/
+echo .venv/
+echo venv/
+echo *.log
+echo .vscode/
+echo .idea/
+echo .DS_Store
+echo Thumbs.db
+) > .gitignore
