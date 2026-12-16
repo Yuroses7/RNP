@@ -1,104 +1,70 @@
-"""Cloud Run Job entrypoint.
-
-Exit codes: 0 = success, 1 = failure (Cloud Workflow should retry), 3 = same batch already running.
-"""
-from __future__ import annotations
-
+"""Cloud Run Job entry point.   python -m patch_job.main [batch_id]
+Exit code: 0 = COMPLETED, 1 = anything else (so Cloud Workflow can retry / alert)."""
+import logging
+import re
 import sys
+from datetime import datetime
 
-from . import notifier
-from .config import Config, get_secret
-from .db import connect
-from .logging_setup import setup
-from .loader import BatchRepo
-from .source import BigQuerySource, chunk_checksum
-from .validator import validate_row
+import psycopg2
+import psycopg2.extras
 
-log = setup()
+from . import config, loader, notifier, source
+
+log = logging.getLogger("patch_job")
 
 
-def run() -> int:
-    cfg = Config.from_env()
-    log.info("job start", extra={"ctx": {"batch_id": cfg.batch_id, "chunk_size": cfg.chunk_size}})
+def summary(conn, batch_id):
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM patch_exp.v_patch_batch_summary WHERE batch_id=%s", (batch_id,))
+        return cur.fetchone() or {"batch_id": batch_id, "status": "NOT_FOUND"}
 
-    conn = connect(cfg)
-    repo = BatchRepo(conn)
-    summary: dict = {}
+
+def run(cfg, batch_id) -> int:
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", batch_id):
+        raise ValueError("BATCH_ID_INVALID")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", cfg.secret_key_hex):
+        raise ValueError("SECRET_KEY_INVALID: need 64 hex chars")
+
+    load_conn = psycopg2.connect(cfg.loader_dsn)
     try:
-        if not repo.try_lock(cfg.batch_id):
-            log.error("batch already running", extra={"ctx": {"batch_id": cfg.batch_id}})
-            return 3
-
-        # 6.1 Fetch ---------------------------------------------------------
-        src = BigQuerySource(cfg.gcp_project, cfg.source_table)
-        src.check_schema()
-        total = src.count()
-        if total == 0:
-            raise RuntimeError("Source has 0 rows - refusing to continue (check Data Platform job)")
-
-        status = repo.start(cfg.batch_id, cfg.run_date, total, cfg.key_version)
+        status = loader.batch_state(load_conn, batch_id)
         if status == "COMPLETED":
-            log.info("batch already completed - nothing to do")
-            summary = repo.summary(cfg.batch_id)
-            notifier.send(cfg, summary)
-            return 0
+            log.info("batch %s already COMPLETED, nothing to do", batch_id)
+        else:
+            if status in (None, "RECEIVING"):
+                stats = loader.load_batch(load_conn, batch_id,
+                                          source.fetch_rows(cfg.source_dsn, cfg.source_query, cfg.chunk_size),
+                                          cfg.chunk_size)
+                log.info("loaded %s", stats)
+            else:
+                log.info("batch %s is %s: skip load, re-run procedure (resume)", batch_id, status)
 
-        # 6.2a Validate + load STG chunk by chunk --------------------------
-        received = 0
-        loaded = skipped = 0
-        for chunk_no, rows in enumerate(src.iter_chunks(cfg.chunk_size), start=1):
-            first_row_no = received + 1
-            valid, rejected = [], []
-            for i, row in enumerate(rows):
-                row_no = first_row_no + i
-                clean, rej = validate_row(row, cfg.require_new_lt_old)
-                if clean:
-                    valid.append((row_no, clean))
-                else:
-                    rejected.append((row_no, row.get("pan_hash"), rej))
-            received += len(rows)
+            # CALL must run outside a transaction block (the procedure COMMITs per chunk)
+            run_conn = psycopg2.connect(cfg.runner_dsn)
+            run_conn.autocommit = True
+            try:
+                with run_conn.cursor() as cur:
+                    cur.execute("CALL patch_exp.sp_patch_exp_date(%s, %s)", (batch_id, cfg.secret_key_hex))
+            finally:
+                run_conn.close()
 
-            result = repo.load_chunk(
-                cfg.batch_id, chunk_no, first_row_no, received, valid, rejected, chunk_checksum(rows)
-            )
-            loaded += result == "LOADED"
-            skipped += result == "SKIPPED"
-            log.info(
-                "chunk done",
-                extra={"ctx": {"chunk_no": chunk_no, "result": result, "valid": len(valid), "rejected": len(rejected)}},
-            )
-
-        ok, msg = repo.finish_receive(cfg.batch_id, received)
-        if not ok:
-            raise RuntimeError(msg)
-        log.info("receive complete", extra={"ctx": {"received": received, "loaded": loaded, "skipped": skipped}})
-
-        # 6.2b Invoke stored procedure (decrypt -> patch -> log -> purge) ----
-        repo.call_patch_proc(cfg.batch_id, get_secret("PROC_SECRET_KEY"))
-
-        # 6.3 Summary e-mail -----------------------------------------------
-        summary = repo.summary(cfg.batch_id)
-        notifier.send(cfg, summary)
-        return 0 if summary.get("status") == "COMPLETED" else 1
-
-    except Exception as exc:  # noqa: BLE001
-        log.exception("job failed")
-        try:
-            repo.mark_failed(cfg.batch_id, str(exc))
-            summary = repo.summary(cfg.batch_id)
-        except Exception:  # noqa: BLE001
-            log.exception("could not record failure")
-        try:
-            notifier.send(cfg, summary, fallback_error=str(exc))
-        except Exception:  # noqa: BLE001
-            log.exception("could not send failure e-mail")
-        return 1
+        s = summary(load_conn, batch_id)
+        notifier.send(cfg, s)
+        return 0 if s["status"] == "COMPLETED" else 1
     finally:
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
+        load_conn.close()
+
+
+def main(argv=None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    argv = argv if argv is not None else sys.argv[1:]
+    batch_id = argv[0] if argv else "patch_exp_" + datetime.now().strftime("%Y%m%d_%H%M")
+    try:
+        return run(config.load(), batch_id)
+    except Exception as e:                       # never print the secret key or PAN
+        log.error("JOB_FAILED: %s", str(e).replace(config.os.environ.get("PATCH_SECRET_KEY", "\0"), "***"))
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(main())

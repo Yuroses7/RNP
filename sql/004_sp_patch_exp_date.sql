@@ -1,3 +1,4 @@
+
 -- =====================================================================
 -- 004_sp_patch_exp_date.sql
 -- RNP PATCH EXP DATE
@@ -586,4 +587,4 @@ BEGIN
         v_rows_failed;
 
 END;
-$procedure$;ฏ
+$procedure$;
