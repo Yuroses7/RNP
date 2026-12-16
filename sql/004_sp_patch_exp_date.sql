@@ -1,4 +1,3 @@
-
 -- =====================================================================
 -- 004_sp_patch_exp_date.sql
 -- RNP PATCH EXP DATE
@@ -64,6 +63,9 @@ DECLARE
     v_rows_failed   INT := 0;
     v_rows_patched  INT := 0;
     v_rows_skipped  INT := 0;
+    v_ok            INT := 0;
+    v_bad           INT := 0;
+    v_abort         BOOLEAN := FALSE;
 BEGIN
 
     -- =============================================================
@@ -118,6 +120,10 @@ BEGIN
             v_batch_status;
     END IF;
 
+    IF NOT pg_try_advisory_lock(hashtext(p_batch_id)) THEN
+        RAISE EXCEPTION 'BATCH_RUNNING: %', p_batch_id;
+    END IF;
+
     UPDATE patch_exp.patch_batch
     SET status = 'DECRYPTING',
         started_at = COALESCE(started_at, NOW()),
@@ -139,6 +145,8 @@ BEGIN
     LOOP
 
         v_error := NULL;
+        v_ok := 0;
+        v_bad := 0;
 
         BEGIN
 
@@ -253,15 +261,24 @@ BEGIN
                     WHERE batch_id = p_batch_id
                       AND row_no = v_row.row_no;
 
+                    DELETE FROM patch_exp.stg_patch_exp_reject
+                    WHERE batch_id = p_batch_id AND row_no = v_row.row_no;
+
+                    v_ok := v_ok + 1;
+
                 EXCEPTION WHEN OTHERS THEN
 
                     v_error := SQLERRM;
+                    v_bad := v_bad + 1;
 
                     UPDATE patch_exp.stg_patch_exp
                     SET row_status = 'FAILED',
                         error_code = LEFT(v_error, 200)
                     WHERE batch_id = p_batch_id
                       AND row_no = v_row.row_no;
+
+                    DELETE FROM patch_exp.stg_patch_exp_reject
+                    WHERE batch_id = p_batch_id AND row_no = v_row.row_no;
 
                     INSERT INTO patch_exp.stg_patch_exp_reject (
                         batch_id,
@@ -281,6 +298,11 @@ BEGIN
                 END;
 
             END LOOP;
+
+            -- every row failed to decrypt = wrong key / wrong data set -> stop whole batch
+            IF v_ok = 0 AND v_bad > 0 THEN
+                RAISE EXCEPTION 'KEY_SUSPECT: all % rows failed to decrypt', v_bad;
+            END IF;
 
             -- -----------------------------------------------------
             -- PATCH DECRYPTED DATA
@@ -378,7 +400,12 @@ BEGIN
                         'INACTIVE_EXP_REDUCED'
                     )
                     ON CONFLICT (batch_id, row_no)
-                    DO NOTHING;
+                    DO UPDATE SET pan_masked = EXCLUDED.pan_masked,
+                                  exp_date_before = EXCLUDED.exp_date_before,
+                                  exp_date_after  = EXCLUDED.exp_date_after,
+                                  result = EXCLUDED.result,
+                                  reason = EXCLUDED.reason,
+                                  patched_at = NOW();
 
                     UPDATE patch_exp.dec_patch_exp
                     SET status = 'PATCHED',
@@ -425,7 +452,12 @@ BEGIN
                         v_reason
                     )
                     ON CONFLICT (batch_id, row_no)
-                    DO NOTHING;
+                    DO UPDATE SET pan_masked = EXCLUDED.pan_masked,
+                                  exp_date_before = EXCLUDED.exp_date_before,
+                                  exp_date_after  = EXCLUDED.exp_date_after,
+                                  result = EXCLUDED.result,
+                                  reason = EXCLUDED.reason,
+                                  patched_at = NOW();
 
                     UPDATE patch_exp.dec_patch_exp
                     SET status = CASE
@@ -458,7 +490,12 @@ BEGIN
             -- -----------------------------------------------------
 
             UPDATE patch_exp.patch_chunk
-            SET status = 'PATCHED',
+            SET status = CASE WHEN EXISTS (
+                        SELECT 1 FROM patch_exp.stg_patch_exp
+                        WHERE batch_id = p_batch_id
+                          AND chunk_no = v_chunk.chunk_no
+                          AND row_status = 'FAILED')
+                    THEN 'FAILED' ELSE 'PATCHED' END,
                 updated_at = NOW(),
                 error_message = NULL
             WHERE batch_id = p_batch_id
@@ -477,10 +514,15 @@ BEGIN
             WHERE batch_id = p_batch_id
               AND chunk_no = v_chunk.chunk_no;
 
+            IF v_error LIKE 'KEY_SUSPECT%' THEN
+                v_abort := TRUE;
+            END IF;
+
         END;
 
         -- Commit only after the chunk block has ended.
         COMMIT;
+        EXIT WHEN v_abort;
 
     END LOOP;
 
@@ -509,12 +551,7 @@ BEGIN
     UPDATE patch_exp.patch_batch
     SET rows_patched = v_rows_patched,
         rows_skipped = v_rows_skipped,
-        rows_failed = v_rows_failed + (
-            SELECT COUNT(*)
-            FROM patch_exp.log_patch_exp
-            WHERE batch_id = p_batch_id
-              AND result = 'FAILED'
-        ),
+        rows_failed = v_rows_failed,
         status = CASE
             WHEN EXISTS (
                 SELECT 1
@@ -529,14 +566,17 @@ BEGIN
                 WHERE batch_id = p_batch_id
                   AND result = 'FAILED'
             )
-            THEN 'PARTIAL'
+            THEN CASE WHEN v_abort THEN 'FAILED' ELSE 'PARTIAL' END
             ELSE 'COMPLETED'
         END,
+        error_message = CASE WHEN v_abort THEN LEFT(v_error, 500) ELSE NULL END,
         finished_at = NOW(),
         updated_at = NOW()
     WHERE batch_id = p_batch_id;
 
     COMMIT;
+
+    PERFORM pg_advisory_unlock(hashtext(p_batch_id));
 
     RAISE NOTICE
         'Batch % completed. Patched=%, Skipped=%, Failed=%',
@@ -546,4 +586,4 @@ BEGIN
         v_rows_failed;
 
 END;
-$procedure$;
+$procedure$;ฏ
